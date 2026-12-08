@@ -335,7 +335,9 @@ MAX_DETAIL = 100  # per-advisory GETs per run (batch entries lack aliases; detai
 
 
 def parse_deps(path):
-    """Extract (name, ecosystem, version) from a requirements.txt or package-lock.json."""
+    """Extract (name, ecosystem, version) from a requirements.txt or package-lock.json.
+    requirements.txt: `==` is exact; range specs (~=/>=) are flagged and later resolved to
+    the actually-installed version when a .venv/bin/python can be found near the file."""
     base = os.path.basename(path).lower()
     deps, seen = [], set()
     if base.endswith(".txt") or "requirements" in base:
@@ -345,9 +347,10 @@ def parse_deps(path):
                 ln = ln.strip()
                 if not ln or ln.startswith("#") or ln.startswith("-"):
                     continue
-                m = re.match(r"^([A-Za-z0-9_.\-]+)\s*(?:==|~=|>=)\s*([0-9][^\s;,#]*).*$", ln)
+                m = re.match(r"^([A-Za-z0-9_.\-]+)\s*(===|==|~=|>=)\s*([^\s;,#]+).*$", ln)
                 if m:
-                    deps.append({"name": m.group(1), "ecosystem": eco, "version": m.group(2)})
+                    deps.append({"name": m.group(1), "ecosystem": eco, "version": m.group(3),
+                                 "op": m.group(2)})
     elif base.endswith(".json"):
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
@@ -374,6 +377,26 @@ def parse_deps(path):
     return out
 
 
+def resolve_installed(dep, requirements_path):
+    """Return the version actually installed in the nearest .venv around the requirements file."""
+    d = os.path.dirname(os.path.abspath(requirements_path))
+    for _ in range(4):
+        py = os.path.join(d, ".venv", "bin", "python")
+        if os.path.exists(py):
+            try:
+                r = subprocess.run([py, "-c", "import importlib.metadata as m; print(m.version('" + dep["name"] + "'))"],
+                                   capture_output=True, text=True, timeout=30)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    return None
+
+
 def osv_post(payload):
     req = urllib.request.Request(OSV, data=json.dumps(payload).encode(),
                                  headers={"User-Agent": UA, "Content-Type": "application/json"})
@@ -385,6 +408,13 @@ def dep_audit(path, as_json, limit=30):
     deps = parse_deps(path)
     if not deps:
         sys.exit("deps: no pinned dependencies found in " + path)
+    resolved = []
+    for d in deps:
+        if d.get("op") and d["op"] != "==":
+            v = resolve_installed(d, path)
+            if v:
+                d["original_spec"], d["version"], d["installed"] = d["op"] + d["version"], v, True
+                resolved.append(d)
     res = osv_post({"queries": [{"package": {"name": d["name"], "ecosystem": d["ecosystem"]},
                                  "version": d["version"]} for d in deps]})
     hits, cves, budget = [], [], MAX_DETAIL
@@ -408,8 +438,11 @@ def dep_audit(path, as_json, limit=30):
     def show(hs):
         print(f"{len(deps)} deps checked on OSV.dev — {len(hs)} affected:")
         for h in hs[:20]:
-            print(f"  {h['name']}@{h['version']}  {h['ecosystem']}  CVEs: {', '.join(h['cves'][:6])}"
+            print(f"  {h['name']}@{h['version']}{' (installed)' if h.get('installed') else ''}  {h['ecosystem']}  "
+                  f"CVEs: {', '.join(h['cves'][:6])}"
                   + (f"  advisories: {', '.join(h['adv'])}" if h["adv"] else ""))
+        for d in resolved:
+            print(f"  range pin resolved: {d['name']} {d['original_spec']} → auditing installed {d['version']}")
         if cves:
             print(f"next: vulnintel.py triage {' '.join(cves)}")
     out(hits, as_json, show)
